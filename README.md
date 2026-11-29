@@ -1,5 +1,7 @@
 # 655 tok/s DeepSeek-V4.1-Flash (1M Context) on a Budget 4× 80GB CMP 170HX + EPYC Rig
 
+![DeepSeek-V4.1-Flash-1017 655.7 tok/s Benchmark Banner](assets/hero-benchmark.jpg)
+
 **No NVLink. No PLX/PEX88096 PCIe Switch. No H100/A100 SXM Tax.**
 Full-weight **DeepSeek-V4.1-Flash-1017** (552B MoE, 1M context, DSpark 5-token speculative decoding, Engram CPU offload) running at **655.7 tok/s single-stream (`9.06 ms/step`)**, **2,051.3 tok/s @ c=6**, and **3,768.1 tok/s @ c=32** on an ultra-low-cost **4× 80GB watercooled CMP 170HX + Dual EPYC 7532** home-lab server—**beating a 4× A100 80GB PCIe Supermicro server across every concurrency tier**.
 
