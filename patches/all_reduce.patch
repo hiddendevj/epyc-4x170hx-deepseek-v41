@@ -1,237 +1,59 @@
---- /home/ubuntu/patches-tp4/all_reduce.py.orig	2026-11-29 16:23:59.084441219 +0800
-+++ /home/ubuntu/patches-tp4/all_reduce.py	2026-11-29 16:24:43.492865939 +0800
-@@ -1157,6 +1157,77 @@
-             row += ctas
- 
- 
-+class RecDoubleAllReducePostCollapse(OneShotAllReducePostCollapse):
-+    @cute.kernel
-+    def kernel(
-+        self,
-+        x: Int64,
-+        peers: Int64,
-+        generations: Int64,
-+        rank: Int32,
-+        residual: Int64,
-+        post: Int64,
-+        comb: Int64,
-+        pre: Int64,
-+        pre_stride: Int32,
-+        weight: Int64,
-+        residual_out: Int64,
-+        layer_input: Int64,
-+        aux: Int64,
-+        rows: Int32,
-+        eps: Float32,
-+        Storage: cutlass.Constexpr,
-+    ):
-+        tid, _, _ = cute.arch.thread_idx()
-+        row, _, _ = cute.arch.block_idx()
-+        smem = cutlass.utils.SmemAllocator()
-+        storage = smem.allocate(Storage)
-+        sSums = storage.sums.get_tensor(cute.make_layout(self.collapse.warps))
-+        ctas, _, _ = cute.arch.grid_dim()
-+        local = load_u64(peers + Int64(rank) * 8)
-+        peer0 = load_u64(peers + Int64(rank ^ Int32(1)) * 8)
-+        peer1 = load_u64(peers + Int64(rank ^ Int32(2)) * 8)
-+        sentinel = Uint32(NEGATIVE_ZERO_BF16_PAIR)
-+        while row < rows:
-+            generation_address = generations + Int64(row) * 4
-+            generation = load_s32(generation_address)
-+            partial = load_fragment(
-+                x + (Int64(row) * self.fragments + tid) * FRAGMENT_BYTES
-+            )
-+            sanitized = [sanitize_negative_zero_u32(word) for word in partial]
-+            s0_off = self.slot(generation, Int32(0), row, tid)
-+            s1_off = self.slot(generation, Int32(1), row, tid)
-+            store_fragment(peer0 + s0_off, sanitized)
-+            loaded = self.collapse.load_row(
-+                residual, post, comb, pre, pre_stride, weight, row, tid
-+            )
-+            words = cute.make_rmem_tensor(cute.make_layout(4), Uint32)
-+            poll_no_reset(local + s0_off, words)
-+            sum01 = []
-+            for i in cutlass.range_constexpr(4):
-+                lo = bf16_low(sanitized[i]) + bf16_low(words[i])
-+                hi = bf16_high(sanitized[i]) + bf16_high(words[i])
-+                sum01.append(sanitize_negative_zero_u32(pack_bf16x2(lo, hi)))
-+            store_fragment(peer1 + s1_off, sum01)
-+            store_fragment(local + s0_off, [sentinel] * 4)
-+            poll_no_reset(local + s1_off, words)
-+            xs = []
-+            for i in cutlass.range_constexpr(4):
-+                xs.append(bf16_low(sum01[i]) + bf16_low(words[i]))
-+                xs.append(bf16_high(sum01[i]) + bf16_high(words[i]))
-+            store_fragment(local + s1_off, [sentinel] * 4)
-+            self.collapse.finish_row(
-+                xs, loaded, residual_out, layer_input, aux, eps, sSums, row, tid
-+            )
-+            cute.arch.barrier()
-+            if tid == 0:
-+                store_u32(
-+                    generation_address,
-+                    Uint32((generation + 1) % LAMPORT_GENERATIONS),
-+                )
-+            row += ctas
-+
-+
- class OneShotAllReduceFinalizePostCollapse(OneShotAllReducePostCollapse):
-     """One-shot push Lamport all-reduce fused with MoE top-k finalize, shared-expert
-     add, and `PostCollapse` for tiny row counts (`rows <= oneshot_capacity`, e.g.
-@@ -2891,6 +2962,32 @@
- 
- 
- @cache
-+def _recdouble_collapse_kernel(
-+    device_index: int,
-+    hidden: int,
-+    world: int,
-+    capacity: int,
-+    write_aux: bool,
-+    slot_base: int,
-+):
-+    with torch.accelerator.device_index(device_index):
-+        return cute.compile(
-+            RecDoubleAllReducePostCollapse(
-+                hidden, world, capacity, write_aux, slot_base
-+            ),
-+            *(Int64(0),) * 3,
-+            Int32(0),
-+            *(Int64(0),) * 4,
-+            Int32(4),
-+            *(Int64(0),) * 4,
-+            Int32(1),
-+            Int32(1),
-+            Float32(1e-6),
-+            make_fake_stream(),
-+        )
-+
-+
-+@cache
- def _kernel(device_index: int, hidden: int, world: int, capacity: int):
-     """`TwoShotAllReduce` compiled for a device and shape."""
-     with torch.accelerator.device_index(device_index):
-@@ -3016,32 +3113,36 @@
-             if d != local_dev and not torch.cuda.can_device_access_peer(local_dev, d):
-                 ok = 0
-                 break
--    if ok and pcie_opt != "force":
--        phys_ids: list[int | str] = []
--        for d in peer_devs:
--            try:
--                u = getattr(torch.cuda.get_device_properties(d), "uuid", None)
--                if u is not None:
--                    phys_ids.append(f"GPU-{u}")
--                    continue
--            except Exception:
--                pass
--            phys_ids.append(current_platform.visible_device_id_to_physical_device_id(d))
--        switch_ok, worst_lvl = pcie_switch_connected_nvml(phys_ids)
--        if worst_lvl is not None and not switch_ok:
--            ok = 0
--            topo_name = NVML_TOPO_NAMES.get(worst_lvl, f"level={worst_lvl}")
--            init_logger(__name__).info_once(
--                "DSV41: PCIe peers traverse CPU root complex (NVML topology=%s); "
--                "disabling CuTe Lamport P2P collectives and falling back to PyNCCL "
--                "(fine-grained 16B P2P writes congest cross-RC interconnects; "
--                "set VLLM_DSV41_AMPERE_PCIE_COLLECTIVES=force to override, and "
--                "consider NCCL_P2P_LEVEL=SYS if PyNCCL disables P2P).",
--                topo_name,
--            )
--    flag = torch.tensor([ok], dtype=torch.int32, device=tp_group.device)
-+    mode = 0
-+    if ok:
-+        mode = 1
-+        if pcie_opt != "force":
-+            phys_ids: list[int | str] = []
-+            for d in peer_devs:
-+                try:
-+                    u = getattr(torch.cuda.get_device_properties(d), "uuid", None)
-+                    if u is not None:
-+                        phys_ids.append(f"GPU-{u}")
-+                        continue
-+                except Exception:
-+                    pass
-+                phys_ids.append(current_platform.visible_device_id_to_physical_device_id(d))
-+            switch_ok, worst_lvl = pcie_switch_connected_nvml(phys_ids)
-+            if worst_lvl is not None and not switch_ok:
-+                topo_name = NVML_TOPO_NAMES.get(worst_lvl, f"level={worst_lvl}")
-+                if world_size == 4:
-+                    mode = 2
-+                    init_logger(__name__).info_once(
-+                        "DSV41: PCIe peers traverse CPU root complex (NVML topology=%s); "
-+                        "enabling contention-free pcie_node Ring+RecDouble collectives.",
-+                        topo_name,
-+                    )
-+                else:
-+                    mode = 0
-+    flag = torch.tensor([mode], dtype=torch.int32, device=tp_group.device)
-     dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=tp_group.device_group)
--    return "pcie" if int(flag.item()) == 1 else None
-+    res = int(flag.item())
-+    return "pcie_node" if res == 2 else ("pcie" if res == 1 else None)
- 
- 
- def default_ampere_ar_capacity(topology: str) -> int:
-@@ -3074,7 +3175,7 @@
-     raw = os.environ.get("VLLM_DSV41_AMPERE_AR_ONESHOT_ROWS", "").strip()
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/all_reduce.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/all_reduce.py
+@@ -3495,7 +3495,7 @@
      if raw:
          return max(0, min(MAX_ROWS, int(raw)))
--    return 0
-+    return 2 if topology == "pcie_node" else 0
+     if topology == "pcie_node":
+-        return 1
++        return 8
+     return 40 if topology == "pcie" else 0
  
  
- def default_ampere_ar_ring_min_rows(topology: str) -> int:
-@@ -3084,7 +3185,7 @@
-     raw = os.environ.get("VLLM_DSV41_AMPERE_AR_RING_MIN_ROWS", "").strip()
-     if raw:
-         return max(0, min(MAX_ROWS, int(raw)))
--    return 40 if topology == "pcie" else 0
-+    return 1 if topology == "pcie_node" else (40 if topology == "pcie" else 0)
- 
- 
- class AmpereAllReduce:
-@@ -3119,8 +3220,10 @@
-         top_k: int | None = None,
-         oneshot_capacity: int = 0,
-         ring_min_rows: int = 0,
-+        use_recdouble_oneshot: bool = False,
-     ):
-         self.world = dist.get_world_size(group)
-+        self.use_recdouble_oneshot = bool(use_recdouble_oneshot and self.world == 4)
-         self.rank = dist.get_rank(group)
-         self.hidden = hidden
-         self.capacity = capacity
-@@ -3158,8 +3261,9 @@
-             hidden, self.world, two_shot_capacity
-         ).mailbox_bytes()
-         if self.oneshot_capacity > 0:
-+            _oc_fn = _recdouble_collapse_kernel if self.use_recdouble_oneshot else _oneshot_collapse_kernel
-             self.oneshot_collapse_kernels = [
--                _oneshot_collapse_kernel(
-+                _oc_fn(
-                     device.index,
-                     hidden,
-                     self.world,
-@@ -3353,7 +3457,7 @@
+@@ -3597,7 +3597,8 @@
+         ring_base = two_shot_bytes + oneshot_bytes
+         # 4-hop HDB band [hdb_min_rows .. ring_min_rows - 1] for world==4 PCIe
+         # (M=10..19: beats TwoShot by -0.24..-0.31ms and Ring by -0.05..-0.19ms!)
+-        hdb_min_env = int(os.environ.get("VLLM_DSV41_AMPERE_AR_HDB_MIN_ROWS", "10"))
++        hdb_default = "1" if self.use_recdouble_oneshot else "10"
++        hdb_min_env = int(os.environ.get("VLLM_DSV41_AMPERE_AR_HDB_MIN_ROWS", hdb_default))
+         self.hdb_min_rows = (
+             hdb_min_env
+             if (
+@@ -3789,14 +3790,15 @@
          assert self.supports(x)
          out = torch.empty_like(x)
          rows = x.shape[0]
--        if self.ring_min_rows > 0 and rows >= self.ring_min_rows:
-+        if self.ring_min_rows > 0 and (rows >= self.ring_min_rows or self.use_recdouble_oneshot):
+-        if self.ring_min_rows > 0 and (
+-            rows >= self.ring_min_rows or self.use_recdouble_oneshot
+-        ):
++        if self.ring_min_rows > 0 and rows >= self.ring_min_rows:
              kern = self.ring_kernel
              gens = self.ring_generations
          elif self.hdb_min_rows > 0 and rows >= self.hdb_min_rows:
-@@ -3467,10 +3571,10 @@
-         assert routes.dim() == 2 and routes.shape[0] >= rows * top_k
-         assert routes.shape[1] == self.hidden and routes.dtype == torch.bfloat16
-         assert routes.is_contiguous() and routes.data_ptr() % FRAGMENT_BYTES == 0
--        if rows <= self.oneshot_capacity and self.oneshot_finalize_kernels:
-+        if rows <= self.oneshot_capacity and self.oneshot_finalize_kernels and not self.use_recdouble_oneshot:
+             kern = self.hdb_kernel
+             gens = self.hdb_generations
++        elif self.ring_min_rows > 0 and self.use_recdouble_oneshot:
++            kern = self.ring_kernel
++            gens = self.ring_generations
+         else:
+             kern = self.kernel
+             gens = self.generations
+@@ -3912,14 +3914,15 @@
+         ):
              kern = self.oneshot_finalize_kernels[int(write_aux)]
              gens = self.oneshot_generations
--        elif self.ring_min_rows > 0 and rows >= self.ring_min_rows:
-+        elif self.ring_min_rows > 0 and (rows >= self.ring_min_rows or self.use_recdouble_oneshot):
+-        elif self.ring_min_rows > 0 and (
+-            rows >= self.ring_min_rows or self.use_recdouble_oneshot
+-        ):
++        elif self.ring_min_rows > 0 and rows >= self.ring_min_rows:
              kern = self.ring_finalize_kernels[int(write_aux)]
              gens = self.ring_generations
          elif self.hdb_min_rows > 0 and rows >= self.hdb_min_rows and self.hdb_finalize_kernels:
+             kern = self.hdb_finalize_kernels[int(write_aux)]
+             gens = self.hdb_generations
++        elif self.ring_min_rows > 0 and self.use_recdouble_oneshot:
++            kern = self.ring_finalize_kernels[int(write_aux)]
++            gens = self.ring_generations
+         else:
+             kern = self.finalize_kernels[int(write_aux)]
+             gens = self.generations
