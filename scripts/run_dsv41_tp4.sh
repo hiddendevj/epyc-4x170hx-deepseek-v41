@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Launch DeepSeek-V4.1-Flash-1017 (1M context, DSpark, Engram CPU offload)
-# on 4x 80GB SM80 PCIe GPUs (CMP 170HX / A100 PCIe) + AMD EPYC (NODE topology)
+# on 4x 80GB SM80 PCIe GPUs (CMP 170HX / A100 PCIe) + AMD EPYC (Single-Socket 1P or Dual-Socket 2P)
 # with:
 #   - 3-regime contention-free pcie_node decode collectives:
 #       * 2-hop RecDouble (M <= 2 post_collapse AND MoE finalize_post_collapse)
@@ -8,7 +8,7 @@
 #       * 6-hop Ring      (M >= 9)
 #   - Unidirectional Copy-Engine Ring DMA prefill with Block-32 INT8 AllGather
 #     AND Block-32 INT8 Reduce-Scatter (VLLM_DSV41_PREFILL_RS_INT8=1, 1.60x faster)
-#   - Fine-grained Engram/Indexer Lamport AG + 32-core NUMA Node 1 1:1 pinning.
+#   - Auto-detected 1P / 2P NUMA pinning (GPU-local NUMA node + 1:1 Engram CPU threads).
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -18,14 +18,47 @@ VLLM_CACHE="${VLLM_CACHE:-$HOME/vllm-dsv41/cache}"
 VLLM_PORT="${VLLM_PORT:-8000}"
 VLLM_API_KEY="${VLLM_API_KEY:-change-me-in-production}"
 SERVED_NAMES="${SERVED_NAMES:-DeepSeek-V4.1-Flash deepseek-ai/DeepSeek-V4.1-Flash}"
-# Pin to the NUMA node that hosts all 4 GPUs (check with `nvidia-smi topo -m`)
-NUMA_CPUS="${NUMA_CPUS:-32-63,96-127}"
-NUMA_MEMS="${NUMA_MEMS:-1}"
-ENGRAM_CPU_THREADS="${ENGRAM_CPU_THREADS:-8}"
 IMAGE="${IMAGE:-ghcr.io/canoziia/vllm-sm80:latest}"
 CONTAINER_NAME="${CONTAINER_NAME:-dsv41-tp4}"
 ENABLE_PATCHES="${ENABLE_PATCHES:-1}"
 PREFILL_RS_INT8="${PREFILL_RS_INT8:-1}"
+# Set GPU_POWER_LIMIT=0 to skip changing GPU power limit (e.g. for air-cooled GPUs)
+GPU_POWER_LIMIT="${GPU_POWER_LIMIT:-300}"
+
+# Auto-detect GPU NUMA node & CPU list for both Single-Socket (1P) and Dual-Socket (2P) hosts
+if [[ -z "${NUMA_MEMS:-}" ]]; then
+  GPU0_BDF="$(nvidia-smi --query-gpu=pci.bus_id --format=csv,noheader 2>/dev/null | head -n1 | tr 'A-Z' 'a-z' | sed 's/^00000000:/0000:/')"
+  if [[ -n "$GPU0_BDF" && -r "/sys/bus/pci/devices/${GPU0_BDF}/numa_node" ]]; then
+    DETECTED_NODE="$(cat "/sys/bus/pci/devices/${GPU0_BDF}/numa_node")"
+    [[ "$DETECTED_NODE" -ge 0 ]] && NUMA_MEMS="$DETECTED_NODE" || NUMA_MEMS="0"
+  else
+    NUMA_MEMS="0"
+  fi
+fi
+
+if [[ -z "${NUMA_CPUS:-}" ]]; then
+  if [[ -r "/sys/devices/system/node/node${NUMA_MEMS}/cpulist" ]]; then
+    NUMA_CPUS="$(cat "/sys/devices/system/node/node${NUMA_MEMS}/cpulist")"
+  else
+    NUMA_CPUS="0-$(($(nproc) - 1))"
+  fi
+fi
+
+if [[ -z "${ENGRAM_CPU_THREADS:-}" ]]; then
+  # Match physical cores on the GPU NUMA node divided across 4 TP ranks (clamped to 4..12)
+  SOCKETS="$(lscpu 2>/dev/null | awk -F: '/Socket\(s\)/{gsub(/ /,"",$2); print $2; exit}')"
+  CORES_PER_SOCK="$(lscpu 2>/dev/null | awk -F: '/Core\(s\) per socket/{gsub(/ /,"",$2); print $2; exit}')"
+  if [[ -n "$CORES_PER_SOCK" && "$CORES_PER_SOCK" -gt 0 ]]; then
+    CALC_THREADS=$(( CORES_PER_SOCK / 4 ))
+    (( CALC_THREADS < 4 )) && CALC_THREADS=4
+    (( CALC_THREADS > 12 )) && CALC_THREADS=12
+    ENGRAM_CPU_THREADS="$CALC_THREADS"
+  else
+    ENGRAM_CPU_THREADS="8"
+  fi
+fi
+
+echo "Topology auto-config: NUMA_MEMS=${NUMA_MEMS}, NUMA_CPUS=${NUMA_CPUS}, ENGRAM_CPU_THREADS=${ENGRAM_CPU_THREADS} (sockets=${SOCKETS:-?})"
 
 # Auto-detect vLLM site-packages path inside the container (Python 3.14 / 3.12)
 VLLM_SITE="$(docker run --rm --entrypoint python3 "$IMAGE" -c 'import pathlib, vllm; print(pathlib.Path(vllm.__file__).parent)')"
@@ -35,18 +68,31 @@ docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
 mkdir -p "$VLLM_CACHE/tmp"
 
 # Optional host tuning (best-effort; run with sudo or configure via systemd for cold boots):
-# 1. Unlock 300W power limit on watercooled CMP 170HX GPUs
-nvidia-smi -pl 300 >/dev/null 2>&1 || true
+# 1. Unlock power limit on watercooled CMP 170HX GPUs (set GPU_POWER_LIMIT=0 to skip)
+if [[ "$GPU_POWER_LIMIT" != "0" ]]; then
+  nvidia-smi -pl "$GPU_POWER_LIMIT" >/dev/null 2>&1 || true
+fi
 # 2. Switch CPU governor to performance + disable kernel auto NUMA migration
 for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
   [ -w "$g" ] && echo performance > "$g" 2>/dev/null || true
 done
 [ -w /proc/sys/kernel/numa_balancing ] && echo 0 > /proc/sys/kernel/numa_balancing 2>/dev/null || true
-# 3. Disable C2 (400us wake-up) on NUMA Node 1 CPUs
-for c in $(seq 32 63) $(seq 96 127); do
-  [ -w "/sys/devices/system/cpu/cpu${c}/cpuidle/state2/disable" ] && \
-    echo 1 > "/sys/devices/system/cpu/cpu${c}/cpuidle/state2/disable" 2>/dev/null || true
-done
+# 3. Disable C2 (400us wake-up) on GPU NUMA node CPUs if cpuidle is active (no-op when BIOS Global C-state=Disabled)
+if [[ -r "/sys/devices/system/node/node${NUMA_MEMS}/cpulist" ]]; then
+  IFS=',' read -ra RANGES <<< "$(cat "/sys/devices/system/node/node${NUMA_MEMS}/cpulist")"
+  for r in "${RANGES[@]}"; do
+    if [[ "$r" == *-* ]]; then
+      START="${r%-*}"; END="${r#*-}"
+      for c in $(seq "$START" "$END"); do
+        [ -w "/sys/devices/system/cpu/cpu${c}/cpuidle/state2/disable" ] && \
+          echo 1 > "/sys/devices/system/cpu/cpu${c}/cpuidle/state2/disable" 2>/dev/null || true
+      done
+    else
+      [ -w "/sys/devices/system/cpu/cpu${r}/cpuidle/state2/disable" ] && \
+        echo 1 > "/sys/devices/system/cpu/cpu${r}/cpuidle/state2/disable" 2>/dev/null || true
+    fi
+  done
+fi
 
 PATCH_MOUNTS=()
 if [[ "$ENABLE_PATCHES" == "1" ]]; then
