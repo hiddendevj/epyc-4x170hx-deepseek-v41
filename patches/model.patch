@@ -1,0 +1,54 @@
+--- a/vllm/models/deepseek_v41/nvidia/model.py
++++ b/vllm/models/deepseek_v41/nvidia/model.py
+@@ -2487,9 +2487,28 @@
+                 full_buf[M:].zero_()
+             return full_buf
+ 
++        use_rs_int8 = (
++            dma is not None
++            and os.environ.get("VLLM_DSV41_PREFILL_RS_INT8", "1").strip().lower()
++            not in ("0", "false", "no", "off")
++            and hasattr(dma, "supports_full_int8")
++            and (S * H) % 32 == 0
++        )
++        q_scratch_rs = (
++            torch.empty(S * H + (S * H // 32) * 2 + 4096, dtype=torch.uint8, device=dev)
++            if use_rs_int8
++            else None
++        )
++
+         def _rs_bf16(full_t: torch.Tensor, out_shard: torch.Tensor) -> None:
+             inp = _pad_full_bf16(full_t)
+-            if dma is not None and dma.supports_full(inp):
++            if (
++                q_scratch_rs is not None
++                and dma is not None
++                and dma.supports_full_int8(inp)
++            ):
++                dma.reduce_scatter_int8(inp, out_shard, q_scratch_rs, stream=def_stream)
++            elif dma is not None and dma.supports_full(inp):
+                 dma.reduce_scatter(inp, out_shard, stream=def_stream)
+             else:
+                 dist.reduce_scatter_single(out_shard, inp, group=tp_dev_group)
+@@ -2893,7 +2912,9 @@
+                         del a0
+                         ev_h0_ready.record(def_stream)
+                         comm_stream.wait_event(ev_h0_ready)
+-                        if dma.supports_full(y0_buf):
++                        if q_scratch_rs is not None and dma.supports_full_int8(y0_buf):
++                            dma.reduce_scatter_int8(y0_buf, shard_buf[:s_half], q_scratch_rs, stream=comm_stream)
++                        elif dma.supports_full(y0_buf):
+                             dma.reduce_scatter(y0_buf, shard_buf[:s_half], stream=comm_stream)
+                         else:
+                             with torch.cuda.stream(comm_stream):
+@@ -2908,7 +2929,9 @@
+                         del a1
+                         ev_h1_ready.record(def_stream)
+                         comm_stream.wait_event(ev_h1_ready)
+-                        if dma.supports_full(y1_buf):
++                        if q_scratch_rs is not None and dma.supports_full_int8(y1_buf):
++                            dma.reduce_scatter_int8(y1_buf, shard_buf[s_half:], q_scratch_rs, stream=comm_stream)
++                        elif dma.supports_full(y1_buf):
+                             dma.reduce_scatter(y1_buf, shard_buf[s_half:], stream=comm_stream)
+                         else:
+                             with torch.cuda.stream(comm_stream):

@@ -1425,6 +1425,104 @@ class OneShotAllReduceFinalizePostCollapse(OneShotAllReducePostCollapse):
             row += ctas
 
 
+
+class RecDoubleAllReduceFinalizePostCollapse(OneShotAllReduceFinalizePostCollapse):
+    """2-hop pairwise Recursive Doubling Lamport all-reduce (`rank^1`, then
+    `rank^2`) fused with MoE top-k finalize, shared-expert add, and
+    `PostCollapse` for `world == 4` and tiny row counts (`M <= 2`) on
+    cross-RC PCIe (`pcie_node`, e.g. AMD EPYC Rome NODE)."""
+
+    @cute.kernel
+    def kernel(
+        self,
+        routes: Int64,
+        route_weights: Int64,
+        shared: Int64,
+        peers: Int64,
+        generations: Int64,
+        rank: Int32,
+        residual: Int64,
+        post: Int64,
+        comb: Int64,
+        pre: Int64,
+        pre_stride: Int32,
+        weight: Int64,
+        residual_out: Int64,
+        layer_input: Int64,
+        aux: Int64,
+        rows: Int32,
+        eps: Float32,
+        Storage: cutlass.Constexpr,
+    ):
+        tid, _, _ = cute.arch.thread_idx()
+        row, _, _ = cute.arch.block_idx()
+        smem = cutlass.utils.SmemAllocator()
+        storage = smem.allocate(Storage)
+        sSums = storage.sums.get_tensor(cute.make_layout(self.collapse.warps))
+        ctas, _, _ = cute.arch.grid_dim()
+        top_k = self.top_k
+        local = load_u64(peers + Int64(rank) * 8)
+        peer0 = load_u64(peers + Int64(rank ^ Int32(1)) * 8)
+        peer1 = load_u64(peers + Int64(rank ^ Int32(2)) * 8)
+        sentinel = Uint32(NEGATIVE_ZERO_BF16_PAIR)
+        while row < rows:
+            generation_address = generations + Int64(row) * 4
+            generation = load_s32(generation_address)
+            route_words = [
+                load_fragment(
+                    routes
+                    + ((Int64(row) * top_k + k) * self.fragments + tid) * FRAGMENT_BYTES
+                )
+                for k in range(top_k)
+            ]
+            scales = [
+                f32_from_bits(load_u32(route_weights + (Int64(row) * top_k + k) * 4))
+                for k in range(top_k)
+            ]
+            shared_words = load_fragment(
+                shared + (Int64(row) * self.fragments + tid) * FRAGMENT_BYTES
+            )
+            acc = unpack(route_words[0])
+            acc = [value * scales[0] for value in acc]
+            for k in cutlass.range_constexpr(1, top_k):
+                values = unpack(route_words[k])
+                acc = [fma(values[e], scales[k], acc[e]) for e in range(VEC)]
+            shared_values = unpack(shared_words)
+            partial = pack([acc[e] + shared_values[e] for e in range(VEC)])
+            sanitized = [sanitize_negative_zero_u32(word) for word in partial]
+            s0_off = self.slot(generation, Int32(0), row, tid)
+            s1_off = self.slot(generation, Int32(1), row, tid)
+            # Push Step 0 immediately so PCIe flight overlaps local load_row.
+            store_fragment(peer0 + s0_off, sanitized)
+            loaded = self.collapse.load_row(
+                residual, post, comb, pre, pre_stride, weight, row, tid
+            )
+            words = cute.make_rmem_tensor(cute.make_layout(4), Uint32)
+            poll_no_reset(local + s0_off, words)
+            sum01 = []
+            for i in cutlass.range_constexpr(4):
+                lo = bf16_low(sanitized[i]) + bf16_low(words[i])
+                hi = bf16_high(sanitized[i]) + bf16_high(words[i])
+                sum01.append(sanitize_negative_zero_u32(pack_bf16x2(lo, hi)))
+            store_fragment(peer1 + s1_off, sum01)
+            store_fragment(local + s0_off, [sentinel] * 4)
+            poll_no_reset(local + s1_off, words)
+            xs = []
+            for i in cutlass.range_constexpr(4):
+                xs.append(bf16_low(sum01[i]) + bf16_low(words[i]))
+                xs.append(bf16_high(sum01[i]) + bf16_high(words[i]))
+            store_fragment(local + s1_off, [sentinel] * 4)
+            self.collapse.finish_row(
+                xs, loaded, residual_out, layer_input, aux, eps, sSums, row, tid
+            )
+            cute.arch.barrier()
+            if tid == 0:
+                store_u32(
+                    generation_address,
+                    Uint32((generation + 1) % LAMPORT_GENERATIONS),
+                )
+            row += ctas
+
 class RingAllReduce:
     """Single-kernel coalesced push-ring Lamport all-reduce for PCIe P2P at
     medium/large decode batches (`rows >= ring_min_rows`, e.g. `16..192`).
@@ -3244,6 +3342,34 @@ def _recdouble_collapse_kernel(
 
 
 @cache
+def _recdouble_finalize_kernel(
+    device_index: int,
+    hidden: int,
+    world: int,
+    capacity: int,
+    write_aux: bool,
+    top_k: int,
+    slot_base: int,
+):
+    """`RecDoubleAllReduceFinalizePostCollapse` compiled for a device and variant."""
+    with torch.accelerator.device_index(device_index):
+        return cute.compile(
+            RecDoubleAllReduceFinalizePostCollapse(
+                hidden, world, capacity, write_aux, top_k, slot_base
+            ),
+            *(Int64(0),) * 5,
+            Int32(0),
+            *(Int64(0),) * 4,
+            Int32(4),
+            *(Int64(0),) * 4,
+            Int32(1),
+            Int32(1),
+            Float32(1e-6),
+            make_fake_stream(),
+        )
+
+
+@cache
 def _ring_w2_splitk_kernel(
     device_index: int,
     hidden: int,
@@ -3495,7 +3621,7 @@ def default_ampere_ar_ring_min_rows(topology: str) -> int:
     if raw:
         return max(0, min(MAX_ROWS, int(raw)))
     if topology == "pcie_node":
-        return 8
+        return 9
     return 40 if topology == "pcie" else 0
 
 
@@ -3669,11 +3795,16 @@ class AmpereAllReduce:
                 for write_aux in (False, True)
             ]
         )
+        oneshot_fin_fn = (
+            _recdouble_finalize_kernel
+            if self.use_recdouble_oneshot
+            else _oneshot_finalize_kernel
+        )
         self.oneshot_finalize_kernels = (
             []
             if top_k is None or self.oneshot_capacity <= 0
             else [
-                _oneshot_finalize_kernel(
+                oneshot_fin_fn(
                     device.index,
                     hidden,
                     self.world,
@@ -3907,11 +4038,7 @@ class AmpereAllReduce:
         assert routes.dim() == 2 and routes.shape[0] >= rows * top_k
         assert routes.shape[1] == self.hidden and routes.dtype == torch.bfloat16
         assert routes.is_contiguous() and routes.data_ptr() % FRAGMENT_BYTES == 0
-        if (
-            rows <= self.oneshot_capacity
-            and self.oneshot_finalize_kernels
-            and not self.use_recdouble_oneshot
-        ):
+        if rows <= self.oneshot_capacity and self.oneshot_finalize_kernels:
             kern = self.oneshot_finalize_kernels[int(write_aux)]
             gens = self.oneshot_generations
         elif self.ring_min_rows > 0 and rows >= self.ring_min_rows:
